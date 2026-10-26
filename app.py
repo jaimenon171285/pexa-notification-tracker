@@ -3121,9 +3121,10 @@ print(f"TRACKER_ROLE={TRACKER_ROLE} | notifications={RUN_NOTIFICATIONS} | worksp
 
 @app.route("/api/apollo-health", methods=["GET"])
 def api_apollo_health():
-    """A fresh check (no email) plus the alarm's state — for a look by hand."""
-    run = apollo_health.run_checks()
-    return jsonify({"now": run, "alarm": {k: apollo_health._state[k] for k in ("down", "since", "bad_runs")}})
+    """A fresh check of the 5 key functions (no email) plus the alarm's state — every
+    function failing now, from the rotation (Jai, 26 Oct 2026 — audit) — for a look by hand."""
+    run = apollo_health.run_checks(apollo_health.KEY_CHECKS)
+    return jsonify({"now": run, "alarm": apollo_health.summary()})
 
 
 scheduler = BackgroundScheduler()
@@ -3160,6 +3161,8 @@ if RUN_NOTIFICATIONS:
 if RUN_NOTIFICATIONS:
     # Apollo health check (Jai, 23 Oct 2026): every 5 minutes, from outside Google, so an
     # outage like 23 Oct (every function 500 from 8:15am) emails Jai within ~10 minutes.
+    # Since 26 Oct (audit): 30 of the 157 a run, so one function refused 3 checks in a
+    # row (each ~25 minutes apart) is its own email too.
     scheduler.add_job(lambda: apollo_health.tick(graph_client, datetime.now(timezone.utc).isoformat()),
                       "interval", minutes=5, id="apollo_health")
 if RUN_WORKSPACES:
