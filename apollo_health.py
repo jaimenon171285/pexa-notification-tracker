@@ -25,6 +25,14 @@ on its list. Now:
   - any ONE function failing 3 checks in a row is its own alarm (one email
     naming it, one more when it answers again) — the DOWN alarm above stays
     for a platform-wide outage.
+  - the DOWN alarm reads the same 5 key functions (KEY_CHECKS) every run, on
+    top of the 30, as it did on 23 Oct; the 30 drive only the one-function
+    alarm. Judged on the 30 instead, a partial outage (about half of Apollo
+    broken, e.g. a Graph secret disabled) flapped DOWN/back every ~25 minutes
+    with false "back" emails, and each DOWN reset the one-function counts so
+    no function was ever named (review, 26 Oct 2026). "Back" now needs two
+    good runs in a row; both emails name what this run's 30 still see failing,
+    and the counts carry on through an outage (afresh from "back").
 
 The fixes are in the emails: a platform outage — delete and recreate the
 functions (`node tools/recreate-functions.js` in the ITA Page repo); one
@@ -96,13 +104,16 @@ INBOUND_CHECKS = {
 }
 INBOUND_OK = (400, 401, 405)
 ROTATION = PAGE_CHECKS + list(INBOUND_CHECKS)
-KEY_CHECKS = ["sendKeyDatesEmail", "sendItaEmail", "sendFsoEmail", "uploadSdForm", "actionstepLookup"]  # the look by hand
-PER_TICK = 30           # checks a run: 157 / 30 → each function about every 25 minutes
-WORKERS = 10            # checks at once, so 30 that all time out still finish in ~1 minute
+# The platform alarm's 5, checked EVERY run (and by the look by hand) — a fixed set, so a
+# partial outage gets one steady verdict, not a different one per slice (Jai, 26 Oct 2026 — audit review)
+KEY_CHECKS = ["sendKeyDatesEmail", "sendItaEmail", "sendFsoEmail", "uploadSdForm", "actionstepLookup"]
+PER_TICK = 30           # rotation checks a run: 157 / 30 → each function about every 25 minutes
+WORKERS = 10            # checks at once, so 35 (the 5 + 30) that all time out still finish in ~1.5 minutes
 ALERT_TO = ["jai@legalworld.com.au"]
 ALERT_CC = ["teams@legalworld.com.au"]
 ALERT_FROM = "jai@legalworld.com.au"
 DOWN_AFTER = 2          # consecutive bad runs before the platform alarm
+UP_AFTER = 2            # consecutive good runs before "back" — one good run between bad ones is not back
 FAIL_AFTER = 3          # consecutive failed checks of ONE function before its alarm
 TIMEOUT = 20            # seconds per check (a cold start can take a few)
 # The one-function emails (new 26 Oct 2026). Staff-only (Jai, Cc teams@), one when a
@@ -111,7 +122,7 @@ TIMEOUT = 20            # seconds per check (a cold start can take a few)
 # nobody is emailed.
 FUNCTION_ALERTS = os.getenv("APOLLO_HEALTH_FUNCTION_ALERTS", "on").strip().lower() not in ("0", "off", "false", "no")
 
-_state = {"bad_runs": 0, "down": False, "since": None, "last": None, "cursor": 0, "fns": {}}
+_state = {"bad_runs": 0, "good_runs": 0, "down": False, "since": None, "last": None, "cursor": 0, "fns": {}}
 
 
 def check_one(name, session=requests):
@@ -132,15 +143,26 @@ def check_one(name, session=requests):
         return (False, f"no answer ({type(e).__name__})")
 
 
+def _verdict(results):
+    """{name: (ok, detail)} → {bad, failed, results, checked}."""
+    failed = [n for n, (ok, _) in results.items() if not ok]
+    bad = len(failed) * 2 > len(results)        # most of them failing, not one hiccup
+    return {"bad": bad, "failed": failed, "results": {n: d for n, (_, d) in results.items()}, "checked": len(results)}
+
+
 def run_checks(names=None, session=requests):
-    """Check `names` (default: the 5 key ones) at once → {bad, failed, results, checked}."""
-    names = list(names or KEY_CHECKS)
+    """Check `names` (default: the 5 key ones) at once, each once → {bad, failed, results, checked}."""
+    names = list(dict.fromkeys(names or KEY_CHECKS))
     with ThreadPoolExecutor(max_workers=max(1, min(WORKERS, len(names)))) as pool:
         outs = list(pool.map(lambda n: check_one(n, session), names))
-    results = dict(zip(names, outs))
-    failed = [n for n, (ok, _) in results.items() if not ok]
-    bad = len(failed) * 2 > len(names)          # most of them failing, not one hiccup
-    return {"bad": bad, "failed": failed, "results": {n: d for n, (_, d) in results.items()}, "checked": len(names)}
+    return _verdict(dict(zip(names, outs)))
+
+
+def part(run, names):
+    """The checks of `names` out of one run, judged on their own — so the key 5 and the
+    rotation's 30 are checked together (once each) but alarm apart (Jai, 26 Oct 2026 — audit review)."""
+    failed = set(run["failed"])
+    return _verdict({n: (n not in failed, run["results"][n]) for n in names if n in run["results"]})
 
 
 def next_batch(state=None):
@@ -152,25 +174,28 @@ def next_batch(state=None):
 
 
 def step(run, now_iso, state=None):
-    """The platform alarm: one run's outcome → 'down' | 'up' | None. Only says what is
-    due — settle() records it once the email has gone, so a failed send is tried again."""
+    """The platform alarm: one run's KEY_CHECKS → 'down' | 'up' | None. Only says what is
+    due — settle() records it once the email has gone, so a failed send is tried again.
+    Back = UP_AFTER good runs in a row (Jai, 26 Oct 2026 — audit review)."""
     s = _state if state is None else state
     s["last"] = {"at": now_iso, **run}
     if run["bad"]:
         s["bad_runs"] += 1
+        s["good_runs"] = 0
         return "down" if not s["down"] and s["bad_runs"] >= DOWN_AFTER else None
     s["bad_runs"] = 0
-    return "up" if s["down"] else None
+    s["good_runs"] = s.get("good_runs", 0) + 1
+    return "up" if s["down"] and s["good_runs"] >= UP_AFTER else None
 
 
-def step_functions(run, now_iso, state=None):
-    """The one-function alarm → (failing, recovered): names that have just failed
-    FAIL_AFTER checks in a row, and alarmed names answering again. Held while the
-    platform is down or this run is mostly failing — the DOWN email covers that."""
+def step_functions(run, now_iso, state=None, hold=False):
+    """The one-function alarm, from this run's rotation checks → (failing, recovered):
+    names that have just failed FAIL_AFTER checks in a row, and alarmed names answering
+    again. Always counted (so GET /api/apollo-health shows them during an outage too);
+    held while the platform is down or `hold` (this run's key checks mostly failing) —
+    the DOWN email covers that, and a held name goes out on its next check."""
     s = _state if state is None else state
     fns = s.setdefault("fns", {})
-    if s["down"]:
-        return [], []
     failing, recovered = [], []
     for n, detail in run["results"].items():
         f = fns.setdefault(n, {"fails": 0, "since": None, "detail": "", "at": None, "alerted": False})
@@ -182,8 +207,10 @@ def step_functions(run, now_iso, state=None):
             continue
         f["fails"] += 1
         f["since"] = f["since"] or now_iso
-        if not f["alerted"] and f["fails"] >= FAIL_AFTER and not run["bad"]:
+        if not f["alerted"] and f["fails"] >= FAIL_AFTER:
             failing.append(n)
+    if s["down"] or hold:
+        return [], []
     return failing, recovered
 
 
@@ -192,9 +219,12 @@ def settle(event, now_iso, state=None, names=()):
     s = _state if state is None else state
     if event == "down":
         s["down"], s["since"] = True, now_iso
-        s["fns"] = {}       # tracked afresh once it is back, so the outage is not counted against each one
     elif event == "up":
         s["down"] = False
+        # Tracked afresh now it is back, so the outage is not counted against each one. Was
+        # done at DOWN; at "back" the counts stay on GET /api/apollo-health through the
+        # outage (Jai, 26 Oct 2026 — audit review).
+        s["fns"] = {}
     else:
         for n in names:
             s["fns"][n]["alerted"] = event == "failing"
@@ -222,23 +252,38 @@ def _table(rows):
 
 
 FOOTER = ("<p style='font-size:12px;color:#888'>— Apollo health check, from the Render tracker (outside Google): "
-          f"{PER_TICK} functions every 5 minutes, each one about every 25 minutes</p>")
+          f"the {len(KEY_CHECKS)} key functions and {PER_TICK} others every 5 minutes, each one about every 25 minutes</p>")
 
 
-def email_for(event, run, state):
+def email_for(event, run, state, rot=None):
+    """The platform email. `run` = this run's KEY_CHECKS; `rot` = this run's rotation checks —
+    the other functions failing in them are named (Jai, 26 Oct 2026 — audit review)."""
+    rot = rot or {"results": {}, "failed": []}
+    others = {n: rot["results"][n] for n in rot["failed"] if n not in run["results"]}
+    n_o, n_c = len(others), len([n for n in rot["results"] if n not in run["results"]])
     rows = [(n, d, hint_for(n, d) if n in run["failed"] else "") for n, d in run["results"].items()]
     if event == "down":
         subject = "🔴 Apollo is DOWN — functions not answering"
-        lead = ("Apollo's functions are not answering (two checks in a row, 5 minutes apart). "
+        lead = ("Most of Apollo's key functions are not answering (two checks in a row, 5 minutes apart). "
                 "Staff will see 'Failed to fetch' / 'the connection dropped' on sends and uploads.")
         todo = ("<p><b>What fixed it on 23 Oct 2026:</b> delete and recreate the functions — in the ITA Page repo run "
                 "<code>node tools/recreate-functions.js</code> (portal functions first; about 15 minutes until staff can send again). "
                 "Check first that hosting and Firestore are fine and Google has no published outage. If most rows say "
                 "403, the functions are running but not public — fix their access instead of recreating them.</p>")
+        if others:
+            todo += (f"<p>{n_o} of the {n_c} other functions checked this run failed too: {', '.join(others)}. "
+                     "GET /api/apollo-health on the tracker lists every function failing.</p>")
     else:
-        subject = "✅ Apollo is back — functions answering again"
-        lead = f"Apollo's functions are answering again (down since {_when(state.get('since'))})."
-        todo = ""
+        still = len(run["failed"]) + n_o
+        subject = ("✅ Apollo is back — functions answering again" if not still else
+                   f"✅ Apollo is back — {still} function{'' if still == 1 else 's'} still failing")
+        lead = (f"Apollo's key functions are answering again, two checks in a row "
+                f"(down since {_when(state.get('since'))}).")
+        todo = ("" if not others else
+                f"<p><b>Still failing — {n_o} of the {n_c} other functions checked this run.</b> The rest are checked "
+                f"again within about 25 minutes; one that fails {FAIL_AFTER} checks in a row from now gets its own email.</p>"
+                + _table([("<b>Function</b>", "<b>Last answer</b>", "<b>What to do</b>")]
+                         + [(n, d, hint_for(n, d)) for n, d in others.items()]))
     html = (f"<div style='font-family:Arial,sans-serif;font-size:14px;color:#222'><p>{lead}</p>"
             f"{_table(rows)}{todo}{FOOTER}</div>")
     return subject, html
@@ -281,7 +326,8 @@ def summary(state=None):
     """The alarm's state for GET /api/apollo-health — every function failing now."""
     s = _state if state is None else state
     fns = list(s.get("fns", {}).items())
-    return {"down": s["down"], "since": s["since"], "bad_runs": s["bad_runs"], "last_run": (s.get("last") or {}).get("at"),
+    return {"down": s["down"], "since": s["since"], "bad_runs": s["bad_runs"], "good_runs": s.get("good_runs", 0),
+            "key": (s.get("last") or {}).get("results"), "last_run": (s.get("last") or {}).get("at"),
             "rotation": len(ROTATION), "per_tick": PER_TICK, "tracked": len(fns), "function_alerts": FUNCTION_ALERTS,
             "failing": {n: {k: f[k] for k in ("fails", "since", "detail", "alerted")} for n, f in fns if f["fails"]}}
 
@@ -291,22 +337,25 @@ def _send(graph_client, subject, html):
 
 
 def tick(graph_client, now_iso, session=requests, state=None):
-    """One scheduled run: check the next 30, advance both alarms, email on a change →
-    the events emailed (or recorded report-only). Never raises."""
+    """One scheduled run: check the 5 key functions and the next 30 (each once), advance
+    both alarms — the platform one on the 5, the one-function one on the 30 — email on a
+    change → the events emailed (or recorded report-only). Never raises."""
     s = _state if state is None else state
     sent = []
     try:
-        run = run_checks(next_batch(s), session)
-        event = step(run, now_iso, s)
+        batch = next_batch(s)
+        both = run_checks(KEY_CHECKS + batch, session)
+        key, rot = part(both, KEY_CHECKS), part(both, batch)
+        event = step(key, now_iso, s)
         if event:
             try:
-                _send(graph_client, *email_for(event, run, s))
+                _send(graph_client, *email_for(event, key, s, rot))
                 settle(event, now_iso, s)
                 sent.append(event)
-                logger.warning("apollo_health: %s emailed (%s failed)", event, ", ".join(run["failed"]) or "none")
+                logger.warning("apollo_health: %s emailed (%s failed)", event, ", ".join(key["failed"]) or "none")
             except Exception as e:      # not recorded, so the next run tries again
                 logger.error("apollo_health: %s email failed: %s", event, e)
-        failing, recovered = step_functions(run, now_iso, s)
+        failing, recovered = step_functions(rot, now_iso, s, hold=key["bad"])
         for ev, names in (("failing", failing), ("recovered", recovered)):
             if not names:
                 continue
