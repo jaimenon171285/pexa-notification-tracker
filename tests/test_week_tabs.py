@@ -285,8 +285,9 @@ class NotWrittenTwice(unittest.TestCase):
         out = tracker._push_sheet_note("90160", self.NOTE, kind="fso")
         self.assertTrue(out["success"], out)
         self.assertEqual((out["updated"], out["already"], out["error"]), ([], ["5 October - 9 October!J2"], None))
-        self.assertEqual(fake.writes, [])
-        self.assertNotIn("J2", fake.tabs["5 October - 9 October"].fill)   # not repainted either
+        # the words are not written again; the cell had no colour, so it gets the note's (10 Dec 2026)
+        self.assertEqual([w[0] for w in fake.writes], ["fill", "font"])
+        self.assertEqual((out["repainted"], fake.tabs["5 October - 9 October"].fill["J2"]), (["5 October - 9 October!J2"], "#C6EFCE"))
 
     def test_already_anywhere_in_the_cell_and_late(self):
         fake = install({"5 October - 9 October": tab(
@@ -320,7 +321,7 @@ class NotWrittenTwice(unittest.TestCase):
         })
         out = tracker._push_sheet_note("90164", self.NOTE, kind="fso")
         self.assertEqual((out["already"], out["updated"]), (["28 September - 2 October!J2"], ["5 October - 9 October!J2"]))
-        self.assertEqual([w[1] for w in fake.writes], ["5 October - 9 October"])
+        self.assertEqual([w[1] for w in fake.writes if w[0] == "cell"], ["5 October - 9 October"])   # words only where missing (the other cell may be given its colour)
 
     def test_a_note_of_several_lines_must_be_there_whole(self):
         self.assertTrue(tracker._note_already_in("x\nline one\nline two\ny", "line one\nline two"))
@@ -333,6 +334,53 @@ class NotWrittenTwice(unittest.TestCase):
         out = tracker._push_sheet_note("90165", "YES", kind="ttb")      # the formula's own value
         self.assertEqual((out["success"], out["code"], out["already"]), (False, "formula_cell", []))
         self.assertEqual(fake.writes, [])
+
+
+class RepaintedWhenAlreadyOnTop(unittest.TestCase):
+    """The words landed and the colour did not (Jai, 10 Dec 2026: 76318, 76685 and
+    76615 said "SD lodged" in the paralegals' grey). A note already on top of its
+    cell gives the cell its colour — over no colour or one of Apollo's own for
+    that column, never over one a person chose, and never touching the text."""
+    TAB = "14 December - 18 December"
+    LODGED = "SD lodged 19/11/2026 — DAN 1-001 by GlobalX import (From apollo)"
+    FORMS = "SD forms received 04/11/2026 by zane (From apollo)"
+
+    def sheet(self, text, fill=None):
+        fake = install({self.TAB: tab({"colA": "90170 PURCHASE"})})
+        sh = fake.tabs[self.TAB]
+        sh.values[1][6] = sh.formulas[1][6] = sh.r1c1[1][6] = text
+        if fill:
+            sh.fill["G2"] = fill
+        return fake, sh
+
+    def test_grey_cell_whose_top_line_is_lodged_goes_green(self):
+        fake, sh = self.sheet(f"{self.LODGED}\n{self.FORMS}\nParalegal to draft NSW SD", "#A5A5A5")
+        out = tracker._push_sheet_note("90170", self.LODGED, kind="sdlodged", late=True)
+        self.assertEqual((out["success"], out["updated"], out["already"], out["repainted"]), (True, [], [f"{self.TAB}!G2"], [f"{self.TAB}!G2"]))
+        self.assertEqual((sh.fill["G2"], sh.font["G2"]), ("#C6EFCE", "#000000"))
+        self.assertEqual([w[0] for w in fake.writes], ["fill", "font"])   # the text is not touched
+
+    def test_already_green_is_left(self):
+        fake, sh = self.sheet(self.LODGED, "#C6EFCE")
+        out = tracker._push_sheet_note("90170", self.LODGED, kind="sdlodged")
+        self.assertEqual((out["repainted"], fake.writes), ([], []))
+
+    def test_a_colour_a_person_chose_is_left(self):
+        fake, sh = self.sheet(self.LODGED, "#FFC000")
+        out = tracker._push_sheet_note("90170", self.LODGED, kind="sdlodged")
+        self.assertEqual((out["already"], out["repainted"], fake.writes, sh.fill["G2"]), ([f"{self.TAB}!G2"], [], [], "#FFC000"))
+
+    def test_an_older_line_under_a_newer_one_does_not_repaint(self):
+        # forms received is in the cell but lodged is on top: the cell stays green
+        fake, sh = self.sheet(f"{self.LODGED}\n{self.FORMS}", "#C6EFCE")
+        out = tracker._push_sheet_note("90170", self.FORMS, kind="sdtodo", late=True)
+        self.assertEqual((out["already"], out["repainted"], fake.writes, sh.fill["G2"]), ([f"{self.TAB}!G2"], [], [], "#C6EFCE"))
+
+    def test_a_fill_read_that_fails_never_fails_the_note(self):
+        fake, sh = self.sheet(self.LODGED, "#A5A5A5")
+        with mock.patch.object(fake, "get_excel_cell_fill", side_effect=RuntimeError("graph 503")):
+            out = tracker._push_sheet_note("90170", self.LODGED, kind="sdlodged")
+        self.assertEqual((out["success"], out["repainted"], sh.fill["G2"]), (True, [], "#A5A5A5"))
 
 
 class WorkbookConfig(unittest.TestCase):

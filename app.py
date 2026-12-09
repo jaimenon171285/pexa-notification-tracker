@@ -1293,6 +1293,37 @@ def _note_already_in(existing, note_text):
     return any(have[i:i + n] == want for i in range(len(have) - n + 1))
 
 
+def _repaint_if_top(drive_id, item_id, sheet, cell, existing, note_text, spec, fill, font):
+    """A note already in its cell is not written twice — but its COLOUR may never
+    have landed: the words were put in the cell and the paint was not (a worker
+    killed between the two, or the row re-added on a new tab as text). The cell
+    then says "SD lodged" in the paralegals' grey for good, because every retry
+    finds the line and stops.
+
+    So when the note is the cell's TOP line (the cell takes its latest line's
+    colour), give the cell that note's colour — only when the cell has no
+    colour, or has one of Apollo's own colours for this column. Any other colour
+    is one a person chose and is left alone. The text is never touched.
+    Returns True when the cell was painted. Never raises: the note is there."""
+    try:
+        want = [ln.strip() for ln in str(note_text or "").splitlines() if ln.strip()]
+        have = [ln.strip() for ln in str(existing or "").splitlines() if ln.strip()]
+        if not want or have[:len(want)] != want:
+            return False
+        ours = {str(k["fill"]).upper() for k in APOLLO_KINDS.values()
+                if set(k["headers"]) & set(spec["headers"])}
+        now = str(graph_client.get_excel_cell_fill(drive_id, item_id, sheet, cell) or "").upper()
+        if now == str(fill).upper() or now not in (ours | {"", "#FFFFFF"}):
+            return False
+        graph_client.set_excel_cell_fill(drive_id, item_id, sheet, cell, fill)
+        graph_client.set_excel_cell_font_color(drive_id, item_id, sheet, cell, font)
+        logger.info(f"Apollo note repainted: {sheet}!{cell} {now or 'no fill'} -> {fill} (its line was already on top)")
+        return True
+    except Exception as e:
+        logger.warning(f"Apollo note repaint failed for {sheet}!{cell}: {e}")
+        return False
+
+
 def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=False):
     """Write note_text into Apollo's column on every weekly tab row for this
     matter. Prepends to whatever is already there, so history is never lost.
@@ -1357,7 +1388,7 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
     try:
         drive_id, item_id = graph_client.resolve_sharing_url(sharepoint_url)
         sheets = graph_client.get_excel_worksheets(drive_id, item_id)
-        updated, errors, refused, already = [], [], [], []
+        updated, errors, refused, already, repainted = [], [], [], [], []
 
         # Weekly tabs ONLY (a name that is a date range) — never PEXA CHECK,
         # Import, TTB, Master Data, invoices or whatever helper tab the next
@@ -1421,6 +1452,13 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
                     # Already there (a retry of a note that landed): not twice.
                     if _note_already_in(existing, note_text):
                         already.append(f"{sheet}!{target_cell}")
+                        # Its words are there but maybe not its colour (Jai, 10 Dec
+                        # 2026: "SD lodged ... should be automarked" green — 76318,
+                        # 76685, 76615 said SD lodged in the paralegals' grey). See
+                        # _repaint_if_top.
+                        if spec and _repaint_if_top(drive_id, item_id, sheet, target_cell,
+                                                    existing, note_text, spec, fill, font):
+                            repainted.append(f"{sheet}!{target_cell}")
                         logger.info(f"Apollo note already in {sheet}!{target_cell} for matter {matter_num} — not written twice: {note_text}")
                         continue
                     if late and existing:
@@ -1455,6 +1493,7 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
             "late": bool(late),
             "updated": updated,
             "already": already,
+            "repainted": repainted,
             "refused": refused,
             "errors": errors,
             "error": error,
