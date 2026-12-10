@@ -508,6 +508,20 @@ class GraphClient:
         response.raise_for_status()
         return response.json()
 
+    def set_excel_value_and_format(self, drive_id, item_id, sheet_name, cell_addr, value, number_format):
+        """One cell's value and number format in one call (a date as Excel's day
+        number shown dd/mm/yyyy, so the column sorts — Jai, 11 Dec 2026)."""
+        import urllib.parse
+        safe_sheet = urllib.parse.quote(sheet_name, safe="")
+        url = (f"{GRAPH_API_BASE}/drives/{drive_id}/items/{item_id}"
+               f"/workbook/worksheets/{safe_sheet}/range(address='{cell_addr}')")
+        payload = {"values": [[value]], "numberFormat": [[number_format]]}
+        response = requests.patch(url, headers=self._headers(), json=payload)
+        if response.status_code == 401:
+            self._get_token()
+            response = requests.patch(url, headers=self._headers(), json=payload)
+        response.raise_for_status()
+
     def set_excel_cell_fill(self, drive_id, item_id, sheet_name, cell_addr, fill):
         """Shade one cell, leaving its value alone."""
         import urllib.parse

@@ -2320,6 +2320,187 @@ def api_physicals_update():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+# ---------------------------------------------------------------------------
+#  The two search-date columns (Jai, 11 Dec 2026).
+#
+#  "Dates Searches Ordered" and "Date Searches or Adjustment Sheet Received",
+#  added by hand to the 21 December - 8 January tab (and to come on later tabs).
+#  Apollo owns what is in them: for each matter row it sends what each cell
+#  should hold — a date, "N/A", or nothing — and this writes it:
+#    · a date or N/A  → the value, light green;
+#    · nothing yet    → blank, light red.
+#  A date goes in as a real Excel date (dd/mm/yyyy), so the column sorts.
+#  Found by HEADER, per tab; a tab without the columns is skipped. A cell
+#  holding a formula, or anything a person typed that is not a date or N/A,
+#  is left alone. One tab per call: one read, then only the cells that changed
+#  (with `paint`, every cell's colour is put right too, in runs).
+SEARCH_DATE_COLS = {
+    "f": ["dates searches ordered", "date searches ordered", "searches ordered"],
+    "g": ["date searches or adjustment sheet received", "date searches received/adjustment sheet received",
+          "date searches received / adjustment sheet received", "date searches received",
+          "date searches or adjustment sheet recieved"],
+}
+SEARCH_DATE_GREEN = "#C6EFCE"
+SEARCH_DATE_RED = "#FFC7CE"
+
+
+def _excel_serial(ddmmyyyy):
+    """'10/12/2026' -> Excel's day number (46366), or None."""
+    import re
+    from datetime import date
+    m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", str(ddmmyyyy or "").strip())
+    if not m:
+        return None
+    try:
+        return (date(int(m.group(3)), int(m.group(2)), int(m.group(1))) - date(1899, 12, 30)).days
+    except ValueError:
+        return None
+
+
+def _search_date_cell_state(cur, formula, want):
+    """What to do with one cell. `want` is '', 'N/A' or 'dd/mm/yyyy'.
+    -> ("leave", why) | ("same", value) | ("write", value)   value: '' | 'N/A' | int serial"""
+    import re
+    if isinstance(formula, str) and formula.startswith("="):
+        return "leave", "formula"
+    want = str(want or "").strip()
+    if want and want.upper() != "N/A":
+        target = _excel_serial(want)
+        if target is None:
+            return "leave", "bad date sent"
+    else:
+        target = "N/A" if want else ""
+    if cur is None or (isinstance(cur, str) and not cur.strip()):
+        now = ""
+    elif isinstance(cur, bool):
+        return "leave", "typed by hand"
+    elif isinstance(cur, (int, float)):
+        now = int(cur)
+    else:
+        s = str(cur).strip()
+        if s.upper() == "N/A":
+            now = "N/A"
+        elif re.fullmatch(r"\d{2}/\d{2}/\d{4}", s) and _excel_serial(s) is not None:
+            now = _excel_serial(s)
+        else:
+            return "leave", "typed by hand"
+    return ("same", target) if now == target else ("write", target)
+
+
+def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False):
+    import re
+    data = graph_client.get_excel_used_range_with_formulas(drive_id, item_id, sheet)
+    values, formulas, address = data["values"], data["formulas"], data["address"]
+    out = {"sheet": sheet, "written": [], "painted": [], "left": [], "rows": 0, "columns": {}}
+    if not values or len(values) < 2:
+        out["skipped"] = "empty tab"
+        return out
+    cols = {k: _find_col_by_header(values, names) for k, names in SEARCH_DATE_COLS.items()}
+    cols = {k: c for k, c in cols.items() if c is not None}
+    out["columns"] = {k: _col_letter(c) for k, c in cols.items()}
+    if not cols:
+        out["skipped"] = "no search-date columns on this tab"
+        return out
+    start = 1
+    if address and "!" in address:
+        m = re.match(r"[A-Z]+(\d+)", address.split("!")[1])
+        if m:
+            start = int(m.group(1))
+    header_row = 0
+    for ri in range(min(20, len(values))):
+        if any(str(values[ri][c] or "").strip().lower() in SEARCH_DATE_COLS[k] for k, c in cols.items() if c < len(values[ri])):
+            header_row = ri
+            break
+    colour_of = {}   # (key, ri) -> fill, for the paint pass
+    for ri in range(header_row + 1, len(values)):
+        m = re.match(r"(\d{3,6})(?!\d)", str(values[ri][0] or "").strip())
+        if not m or m.group(1) not in matters:
+            continue
+        want_row = matters[m.group(1)] or {}
+        out["rows"] += 1
+        for key, c in cols.items():
+            if key not in want_row or c >= len(values[ri]):
+                continue
+            cell = f"{_col_letter(c)}{start + ri}"
+            formula = formulas[ri][c] if ri < len(formulas) and c < len(formulas[ri]) else None
+            verdict, value = _search_date_cell_state(values[ri][c], formula, want_row[key])
+            if verdict == "leave":
+                out["left"].append({"cell": cell, "why": value})
+                continue
+            fill = SEARCH_DATE_GREEN if value != "" else SEARCH_DATE_RED
+            if verdict == "write":
+                if not dry:
+                    graph_client.set_excel_value_and_format(drive_id, item_id, sheet, cell, value,
+                                                            "dd/mm/yyyy" if isinstance(value, int) else "General")
+                    graph_client.set_excel_cell_fill(drive_id, item_id, sheet, cell, fill)
+                out["written"].append({"cell": cell, "value": str(want_row[key] or ""), "fill": fill})
+            elif paint:
+                colour_of[(key, ri)] = fill
+    if paint:
+        for key, c in cols.items():
+            rows = sorted(ri for (k, ri) in colour_of if k == key)
+            i = 0
+            while i < len(rows):
+                j = i
+                while j + 1 < len(rows) and rows[j + 1] == rows[j] + 1 and colour_of[(key, rows[j + 1])] == colour_of[(key, rows[i])]:
+                    j += 1
+                letter = _col_letter(c)
+                addr = f"{letter}{start + rows[i]}" if i == j else f"{letter}{start + rows[i]}:{letter}{start + rows[j]}"
+                if not dry:
+                    graph_client.set_excel_cell_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])])
+                out["painted"].append({"range": addr, "fill": colour_of[(key, rows[i])]})
+                i = j + 1
+    return out
+
+
+@app.route("/api/search-dates/tabs", methods=["GET"])
+def api_search_dates_tabs():
+    """GET [?from=YYYY-MM-DD] — the weekly tabs that end on or after `from`
+    (default: a week ago). Names only; no tab is read."""
+    missing = _workbook_not_configured()
+    if missing:
+        return jsonify({"success": False, "error": missing}), 500
+    try:
+        sharepoint_url = os.getenv("SHAREPOINT_EXCEL_URL", "")
+        drive_id, item_id = graph_client.resolve_sharing_url(sharepoint_url)
+        sheets = graph_client.get_excel_worksheets(drive_id, item_id)
+        since = str(request.args.get("from") or (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d"))[:10]
+        tabs = [{"sheet": s, "end": _week_tab_end_iso(s)} for s in _week_tabs(sheets)]
+        return jsonify({"success": True, "from": since, "tabs": [t for t in tabs if t["end"] and t["end"] >= since]})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/search-dates", methods=["POST"])
+def api_search_dates():
+    """POST {sheet, matters: {"76901": {"f": "10/12/2026"|"N/A"|"", "g": ...}}[, dry][, paint][, token]}
+    — put the two search-date columns right on ONE weekly tab."""
+    data = request.get_json(silent=True) or {}
+    required = os.getenv("APOLLO_NOTE_TOKEN", "")
+    if required and str(data.get("token", "")) != required:
+        return jsonify({"success": False, "error": "unauthorized"}), 401
+    sheet = str(data.get("sheet") or "").strip()
+    matters = data.get("matters")
+    if not sheet or not isinstance(matters, dict):
+        return jsonify({"success": False, "error": "sheet and matters are required"}), 400
+    missing = _workbook_not_configured()
+    if missing:
+        return jsonify({"success": False, "error": missing}), 500
+    try:
+        sharepoint_url = os.getenv("SHAREPOINT_EXCEL_URL", "")
+        drive_id, item_id = graph_client.resolve_sharing_url(sharepoint_url)
+        sheets = graph_client.get_excel_worksheets(drive_id, item_id)
+        if sheet not in _week_tabs(sheets):
+            return jsonify({"success": False, "error": "not a weekly tab of the workbook: %s" % sheet}), 400
+        out = _sync_search_dates(drive_id, item_id, sheet, {str(k): v for k, v in matters.items()},
+                                 dry=bool(data.get("dry")), paint=bool(data.get("paint")))
+        out.update({"success": True, "dry": bool(data.get("dry"))})
+        return jsonify(out)
+    except Exception as e:
+        logger.error("search-dates failed on %s: %s", sheet, e)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @app.route("/api/adj-note/recolour", methods=["POST"])
 def api_adj_note_recolour():
     """POST {matterNumber, kind, onlyIfFill[, dry][, token]} — re-shade Apollo's
