@@ -508,19 +508,45 @@ class GraphClient:
         response.raise_for_status()
         return response.json()
 
-    def set_excel_value_and_format(self, drive_id, item_id, sheet_name, cell_addr, value, number_format):
-        """One cell's value and number format in one call (a date as Excel's day
-        number shown dd/mm/yyyy, so the column sorts — Jai, 11 Dec 2026)."""
+    def _patch_with_retry(self, url, payload, tries=4):
+        """PATCH that waits out Microsoft's throttle (429 / 503 with Retry-After)
+        and raises if it still fails, so a write is never half-believed."""
+        import time
+        response = None
+        for attempt in range(tries):
+            response = requests.patch(url, headers=self._headers(), json=payload)
+            if response.status_code == 401:
+                self._get_token()
+                response = requests.patch(url, headers=self._headers(), json=payload)
+            if response.status_code in (429, 503, 504) and attempt < tries - 1:
+                try:
+                    wait = float(response.headers.get("Retry-After", "") or 0)
+                except ValueError:
+                    wait = 0
+                time.sleep(min(max(wait, 2 * (attempt + 1)), 20))
+                continue
+            break
+        response.raise_for_status()
+
+    def patch_excel_range_values(self, drive_id, item_id, sheet_name, range_addr, values, number_formats=None):
+        """Write a block's values (and number formats) in ONE call. A null cell in
+        either list is left exactly as it is — Graph skips nulls."""
         import urllib.parse
         safe_sheet = urllib.parse.quote(sheet_name, safe="")
         url = (f"{GRAPH_API_BASE}/drives/{drive_id}/items/{item_id}"
-               f"/workbook/worksheets/{safe_sheet}/range(address='{cell_addr}')")
-        payload = {"values": [[value]], "numberFormat": [[number_format]]}
-        response = requests.patch(url, headers=self._headers(), json=payload)
-        if response.status_code == 401:
-            self._get_token()
-            response = requests.patch(url, headers=self._headers(), json=payload)
-        response.raise_for_status()
+               f"/workbook/worksheets/{safe_sheet}/range(address='{range_addr}')")
+        payload = {"values": values}
+        if number_formats is not None:
+            payload["numberFormat"] = number_formats
+        self._patch_with_retry(url, payload)
+
+    def set_excel_range_fill(self, drive_id, item_id, sheet_name, range_addr, fill):
+        """Shade a cell or a run of cells; waits out a throttle and raises on failure."""
+        import urllib.parse
+        safe_sheet = urllib.parse.quote(sheet_name, safe="")
+        url = (f"{GRAPH_API_BASE}/drives/{drive_id}/items/{item_id}"
+               f"/workbook/worksheets/{safe_sheet}/range(address='{range_addr}')/format/fill")
+        self._patch_with_retry(url, {"color": fill})
 
     def set_excel_cell_fill(self, drive_id, item_id, sheet_name, cell_addr, fill):
         """Shade one cell, leaving its value alone."""

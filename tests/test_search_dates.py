@@ -20,14 +20,11 @@ GREEN, RED = "#C6EFCE", "#FFC7CE"
 
 
 class Graph(G.FakeGraph):
-    def set_excel_value_and_format(self, d, i, name, cell, value, fmt):
-        self.writes.append(("value", name, cell, value, fmt))
-        r, c = self._rc(cell)
-        sh = self.tabs[name]
-        sh.values[r][c] = sh.formulas[r][c] = value
+    def patch_excel_range_values(self, d, i, name, addr, values, formats=None):
+        self.writes.append(("values", name, addr, values, formats))
 
-    def set_excel_cell_fill(self, d, i, name, cell, fill):   # a range is fine here
-        self.writes.append(("fill", name, cell, fill))
+    def set_excel_range_fill(self, d, i, name, addr, fill):
+        self.writes.append(("fill", name, addr, fill))
 
 
 def sheet(*rows):
@@ -50,19 +47,25 @@ class SearchDates(unittest.TestCase):
     def test_a_date_is_an_excel_date_in_green_and_nothing_yet_is_red(self):
         fake, out = run({TAB: sheet(("90170 purchase", "", ""))}, {"90170": {"f": "10/12/2026", "g": ""}}, paint=True)
         self.assertEqual(out["columns"], {"f": "F", "g": "G"})
-        self.assertEqual(fake.writes, [("value", TAB, "F3", 46366, "dd/mm/yyyy"), ("fill", TAB, "F3", GREEN),
+        self.assertEqual(fake.writes, [("values", TAB, "F3:F3", [[46366]], [["dd/mm/yyyy"]]), ("fill", TAB, "F3", GREEN),
                                        ("fill", TAB, "G3", RED)])
         self.assertEqual(tracker._excel_serial("31/12/2026"), 46387)
 
     def test_a_sale_is_na_in_green(self):
         fake, out = run({TAB: sheet(("90171 sale", "", ""))}, {"90171": {"f": "N/A", "g": "08/12/2026"}})
-        self.assertEqual(fake.writes, [("value", TAB, "F3", "N/A", "General"), ("fill", TAB, "F3", GREEN),
-                                       ("value", TAB, "G3", 46364, "dd/mm/yyyy"), ("fill", TAB, "G3", GREEN)])
+        self.assertEqual(fake.writes, [("values", TAB, "F3:F3", [["N/A"]], [["General"]]), ("values", TAB, "G3:G3", [[46364]], [["dd/mm/yyyy"]]),
+                                       ("fill", TAB, "F3", GREEN), ("fill", TAB, "G3", GREEN)])
 
     def test_nothing_changed_writes_nothing_without_paint(self):
         fake, out = run({TAB: sheet(("90170 purchase", 46366, ""), ("90171 sale", "N/A", "08/12/2026"))},
                         {"90170": {"f": "10/12/2026", "g": ""}, "90171": {"f": "N/A", "g": "08/12/2026"}})
         self.assertEqual((fake.writes, out["written"], out["rows"]), ([], [], 2))
+
+    def test_one_call_a_column_with_null_for_cells_that_are_not_ours(self):
+        rows = [("90170 purchase", "", ""), ("Tuesday", "", ""), ("90171 purchase", "by hand", ""), ("90172 sale", "", "")]
+        fake, out = run({TAB: sheet(*rows)}, {"90170": {"f": "10/12/2026"}, "90171": {"f": "10/12/2026"}, "90172": {"f": "N/A"}})
+        self.assertEqual(fake.writes, [("values", TAB, "F3:F6", [[46366], [None], [None], ["N/A"]], [["dd/mm/yyyy"], [None], [None], ["General"]]),
+                                       ("fill", TAB, "F3", GREEN), ("fill", TAB, "F6", GREEN)])
 
     def test_paint_shades_in_runs(self):
         rows = [("9017%d purchase" % i, "", "") for i in range(4)]
@@ -71,7 +74,7 @@ class SearchDates(unittest.TestCase):
 
     def test_a_date_that_is_taken_back_goes_blank_and_red(self):
         fake, out = run({TAB: sheet(("90170 purchase", 46366, ""))}, {"90170": {"f": "", "g": ""}})
-        self.assertEqual(fake.writes, [("value", TAB, "F3", "", "General"), ("fill", TAB, "F3", RED)])
+        self.assertEqual(fake.writes, [("values", TAB, "F3:F3", [[""]], [["General"]]), ("fill", TAB, "F3", RED)])
 
     def test_hand_text_and_formulas_are_left(self):
         sh = sheet(("90170 purchase", "ordered by o/s - JM", ""), ("90171 purchase", "", ""))
@@ -95,7 +98,7 @@ class SearchDates(unittest.TestCase):
         fake, out = run({TAB: sheet(("90170 purchase", "", ""))}, {"90170": {"f": "10/12/2026", "g": ""}}, dry=True, paint=True)
         self.assertEqual(fake.writes, [])
         self.assertEqual(out["written"], [{"cell": "F3", "value": "10/12/2026", "fill": GREEN}])
-        self.assertEqual(out["painted"], [{"range": "G3", "fill": RED}])
+        self.assertEqual(out["painted"], [{"range": "F3", "fill": GREEN}, {"range": "G3", "fill": RED}])
 
     def test_a_bad_date_is_never_written(self):
         fake, out = run({TAB: sheet(("90170 purchase", "", ""))}, {"90170": {"f": "2026-12-10"}})

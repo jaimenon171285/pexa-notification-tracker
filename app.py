@@ -2411,7 +2411,8 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
         if any(str(values[ri][c] or "").strip().lower() in SEARCH_DATE_COLS[k] for k, c in cols.items() if c < len(values[ri])):
             header_row = ri
             break
-    colour_of = {}   # (key, ri) -> fill, for the paint pass
+    colour_of = {}   # (key, ri) -> fill, for the colour pass
+    to_write = {}    # key -> {ri: value}
     for ri in range(header_row + 1, len(values)):
         m = re.match(r"(\d{3,6})(?!\d)", str(values[ri][0] or "").strip())
         if not m or m.group(1) not in matters:
@@ -2429,27 +2430,37 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
                 continue
             fill = SEARCH_DATE_GREEN if value != "" else SEARCH_DATE_RED
             if verdict == "write":
-                if not dry:
-                    graph_client.set_excel_value_and_format(drive_id, item_id, sheet, cell, value,
-                                                            "dd/mm/yyyy" if isinstance(value, int) else "General")
-                    graph_client.set_excel_cell_fill(drive_id, item_id, sheet, cell, fill)
+                to_write.setdefault(key, {})[ri] = value
+                colour_of[(key, ri)] = fill
                 out["written"].append({"cell": cell, "value": str(want_row[key] or ""), "fill": fill})
             elif paint:
                 colour_of[(key, ri)] = fill
-    if paint:
-        for key, c in cols.items():
-            rows = sorted(ri for (k, ri) in colour_of if k == key)
-            i = 0
-            while i < len(rows):
-                j = i
-                while j + 1 < len(rows) and rows[j + 1] == rows[j] + 1 and colour_of[(key, rows[j + 1])] == colour_of[(key, rows[i])]:
-                    j += 1
-                letter = _col_letter(c)
-                addr = f"{letter}{start + rows[i]}" if i == j else f"{letter}{start + rows[i]}:{letter}{start + rows[j]}"
-                if not dry:
-                    graph_client.set_excel_cell_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])])
-                out["painted"].append({"range": addr, "fill": colour_of[(key, rows[i])]})
-                i = j + 1
+    # One call a column for the values: a block from the first changed row to the
+    # last, with null for every cell that is not ours to change (Graph leaves a
+    # null cell exactly as it is). Cell-by-cell was ~90 calls a tab and Microsoft
+    # answered 429 Too Many Requests part-way (11 Dec 2026).
+    for key, rows_vals in to_write.items():
+        letter = _col_letter(cols[key])
+        first, last = min(rows_vals), max(rows_vals)
+        block = [[rows_vals.get(ri)] for ri in range(first, last + 1)]
+        formats = [[("dd/mm/yyyy" if isinstance(rows_vals[ri], int) else "General") if ri in rows_vals else None]
+                   for ri in range(first, last + 1)]
+        if not dry:
+            graph_client.patch_excel_range_values(drive_id, item_id, sheet, f"{letter}{start + first}:{letter}{start + last}", block, formats)
+    # The colours, in runs of neighbouring rows of one colour.
+    for key, c in cols.items():
+        rows = sorted(ri for (k, ri) in colour_of if k == key)
+        i = 0
+        while i < len(rows):
+            j = i
+            while j + 1 < len(rows) and rows[j + 1] == rows[j] + 1 and colour_of[(key, rows[j + 1])] == colour_of[(key, rows[i])]:
+                j += 1
+            letter = _col_letter(c)
+            addr = f"{letter}{start + rows[i]}" if i == j else f"{letter}{start + rows[i]}:{letter}{start + rows[j]}"
+            if not dry:
+                graph_client.set_excel_range_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])])
+            out["painted"].append({"range": addr, "fill": colour_of[(key, rows[i])]})
+            i = j + 1
     return out
 
 
