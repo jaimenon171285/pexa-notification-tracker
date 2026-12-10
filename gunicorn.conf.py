@@ -7,3 +7,9 @@
 # (Jai, 10 Dec 2026 — the grey "SD lodged" cells). Render's logs showed WORKER TIMEOUT
 # on each one.
 timeout = 120
+
+# Four threads in the one worker (11 Dec 2026). A sheet note holds a request for about a minute, and with one
+# thread everything else waited behind it: /api/stats took 40-90 s, so the uptime monitor called the tracker down
+# and Apollo's morning sheet check timed out. Threads let the quick pages answer while a note is being written.
+worker_class = "gthread"
+threads = 4
