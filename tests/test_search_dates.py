@@ -16,14 +16,15 @@ TAB = "21 December - 8 January"
 OLD = "14 December - 18 December"
 HEADER = ["", "Settlement Date", "Jurisdiction", "Possession", "Responsible", "Dates Searches Ordered",
           "Date Searches or Adjustment Sheet Received", "Adjustments", "SD", "JM Bank Notes"]
-GREEN, RED = "#C6EFCE", "#FFC7CE"
+GREEN, RED = "#92D050", "#FFC7CE"
 
 
 class Graph(G.FakeGraph):
     def patch_excel_range_values(self, d, i, name, addr, values, formats=None):
         self.writes.append(("values", name, addr, values, formats))
 
-    def set_excel_range_fill(self, d, i, name, addr, fill):
+    def set_excel_range_fill(self, d, i, name, addr, fill, font=None):
+        assert font == "#000000"   # black text on the fill, whatever the column had
         self.writes.append(("fill", name, addr, fill))
 
 

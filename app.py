@@ -2340,7 +2340,7 @@ SEARCH_DATE_COLS = {
           "date searches received / adjustment sheet received", "date searches received",
           "date searches or adjustment sheet recieved"],
 }
-SEARCH_DATE_GREEN = "#C6EFCE"
+SEARCH_DATE_GREEN = "#92D050"   # the sheet's own bright green, black text (Jai, 11 Dec 2026)
 SEARCH_DATE_RED = "#FFC7CE"
 
 
@@ -2458,7 +2458,7 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
             letter = _col_letter(c)
             addr = f"{letter}{start + rows[i]}" if i == j else f"{letter}{start + rows[i]}:{letter}{start + rows[j]}"
             if not dry:
-                graph_client.set_excel_range_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])])
+                graph_client.set_excel_range_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])], font="#000000")
             out["painted"].append({"range": addr, "fill": colour_of[(key, rows[i])]})
             i = j + 1
     return out
