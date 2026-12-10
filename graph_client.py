@@ -540,15 +540,21 @@ class GraphClient:
             payload["numberFormat"] = number_formats
         self._patch_with_retry(url, payload)
 
-    def set_excel_range_fill(self, drive_id, item_id, sheet_name, range_addr, fill, font=None):
+    def set_excel_range_fill(self, drive_id, item_id, sheet_name, range_addr, fill):
         """Shade a cell or a run of cells; waits out a throttle and raises on failure."""
         import urllib.parse
         safe_sheet = urllib.parse.quote(sheet_name, safe="")
         url = (f"{GRAPH_API_BASE}/drives/{drive_id}/items/{item_id}"
                f"/workbook/worksheets/{safe_sheet}/range(address='{range_addr}')/format/fill")
         self._patch_with_retry(url, {"color": fill})
-        if font:
-            self._patch_with_retry(url[:-len("/fill")] + "/font", {"color": font})
+
+    def set_excel_range_font(self, drive_id, item_id, sheet_name, range_addr, color):
+        """The text colour of a cell or a block; waits out a throttle and raises on failure."""
+        import urllib.parse
+        safe_sheet = urllib.parse.quote(sheet_name, safe="")
+        url = (f"{GRAPH_API_BASE}/drives/{drive_id}/items/{item_id}"
+               f"/workbook/worksheets/{safe_sheet}/range(address='{range_addr}')/format/font")
+        self._patch_with_retry(url, {"color": color})
 
     def set_excel_cell_fill(self, drive_id, item_id, sheet_name, cell_addr, fill):
         """Shade one cell, leaving its value alone."""

@@ -2447,9 +2447,14 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
                    for ri in range(first, last + 1)]
         if not dry:
             graph_client.patch_excel_range_values(drive_id, item_id, sheet, f"{letter}{start + first}:{letter}{start + last}", block, formats)
-    # The colours, in runs of neighbouring rows of one colour.
+    # The colours, in runs of neighbouring rows of one colour. Black text is set
+    # ONCE a column, from the first coloured row to the last (one call, not one a
+    # run): the column had white text, unreadable on the fills.
     for key, c in cols.items():
         rows = sorted(ri for (k, ri) in colour_of if k == key)
+        if rows and not dry:
+            letter = _col_letter(c)
+            graph_client.set_excel_range_font(drive_id, item_id, sheet, f"{letter}{start + rows[0]}:{letter}{start + rows[-1]}", "#000000")
         i = 0
         while i < len(rows):
             j = i
@@ -2458,7 +2463,7 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
             letter = _col_letter(c)
             addr = f"{letter}{start + rows[i]}" if i == j else f"{letter}{start + rows[i]}:{letter}{start + rows[j]}"
             if not dry:
-                graph_client.set_excel_range_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])], font="#000000")
+                graph_client.set_excel_range_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])])
             out["painted"].append({"range": addr, "fill": colour_of[(key, rows[i])]})
             i = j + 1
     return out

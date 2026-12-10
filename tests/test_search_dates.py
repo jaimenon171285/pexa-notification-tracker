@@ -20,12 +20,19 @@ GREEN, RED = "#92D050", "#FFC7CE"
 
 
 class Graph(G.FakeGraph):
+    def __init__(self, tabs):
+        super().__init__(tabs)
+        self.fonts = []
+
     def patch_excel_range_values(self, d, i, name, addr, values, formats=None):
         self.writes.append(("values", name, addr, values, formats))
 
-    def set_excel_range_fill(self, d, i, name, addr, fill, font=None):
-        assert font == "#000000"   # black text on the fill, whatever the column had
+    def set_excel_range_fill(self, d, i, name, addr, fill):
         self.writes.append(("fill", name, addr, fill))
+
+    def set_excel_range_font(self, d, i, name, addr, color):   # black text, once a column
+        assert color == "#000000"
+        self.fonts.append((name, addr))
 
 
 def sheet(*rows):
@@ -72,6 +79,7 @@ class SearchDates(unittest.TestCase):
         rows = [("9017%d purchase" % i, "", "") for i in range(4)]
         fake, out = run({TAB: sheet(*rows)}, {"9017%d" % i: {"f": "", "g": ""} for i in range(4)}, paint=True)
         self.assertEqual(fake.writes, [("fill", TAB, "F3:F6", RED), ("fill", TAB, "G3:G6", RED)])
+        self.assertEqual(fake.fonts, [(TAB, "F3:F6"), (TAB, "G3:G6")])   # one call a column
 
     def test_a_date_that_is_taken_back_goes_blank_and_red(self):
         fake, out = run({TAB: sheet(("90170 purchase", 46366, ""))}, {"90170": {"f": "", "g": ""}})
