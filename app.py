@@ -2552,6 +2552,8 @@ NOTE_LINE_KINDS = [
     ("mot invited to pexa", ["bank"]),
 ]
 NOTE_COLOUR_COLUMNS = ["adjustments", "sd", "bank", "fso"]   # one kind per Apollo column (TTB holds a formula)
+NOTE_COLOUR_HAND_MARKS = {"#C6EFCE", "#98FC04"}   # done-green, review green
+NOTE_COLOUR_START = "#A5A5A5"                     # the paralegals' grey
 
 
 def _kinds_for_top_line(line, column_kind):
@@ -2611,6 +2613,14 @@ def _check_note_colours(drive_id, item_id, sheet, dry=False):
             out["left"].append({"cell": cell, "why": "a colour a person chose", "fill": now})
             continue
         spec = APOLLO_KINDS[kinds[0]]
+        # People use two of these colours themselves: the done-green and the
+        # review green mark a cell finished or under review by hand, whatever its
+        # top line says. And the paralegals' grey is where a cell STARTS, so a
+        # cell is never taken back to it. (The first dry run would have turned
+        # hand-marked green cells grey — 11 Dec 2026.)
+        if now in NOTE_COLOUR_HAND_MARKS or str(spec["fill"]).upper() == NOTE_COLOUR_START:
+            out["left"].append({"cell": cell, "why": "may be marked by hand", "fill": now})
+            continue
         if not dry:
             graph_client.set_excel_range_fill(drive_id, item_id, sheet, cell, spec["fill"])
             graph_client.set_excel_range_font(drive_id, item_id, sheet, cell, spec.get("font", APOLLO_FONT))
