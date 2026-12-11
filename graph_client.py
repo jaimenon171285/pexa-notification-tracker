@@ -580,6 +580,45 @@ class GraphClient:
                f"{safe_sheet}/range(address='{cell_addr}')/format/font")
         return self._request("GET", url).get("color")
 
+    def get_excel_cell_fills(self, drive_id, item_id, sheet_name, cells):
+        """Many cells' background colours in few calls: Graph JSON batching, 20
+        reads a request. Returns {cell: "#RRGGBB" | "" | None} — None when that
+        cell's colour could not be read (it is then left alone by the caller)."""
+        import time
+        import urllib.parse
+        safe_sheet = urllib.parse.quote(sheet_name, safe="")
+        base = f"/drives/{drive_id}/items/{item_id}/workbook/worksheets/{safe_sheet}"
+        out = {c: None for c in cells}
+        cells = list(cells)
+        for i in range(0, len(cells), 20):
+            chunk = cells[i:i + 20]
+            pending = {str(n): c for n, c in enumerate(chunk)}
+            for attempt in range(4):
+                body = {"requests": [{"id": k, "method": "GET", "url": f"{base}/range(address='{c}')/format/fill"}
+                                     for k, c in pending.items()]}
+                response = requests.post(f"{GRAPH_API_BASE}/$batch", headers=self._headers(), json=body)
+                if response.status_code == 401:
+                    self._get_token()
+                    response = requests.post(f"{GRAPH_API_BASE}/$batch", headers=self._headers(), json=body)
+                if response.status_code in (429, 503, 504):
+                    time.sleep(min(2 * (attempt + 1), 15))
+                    continue
+                response.raise_for_status()
+                again = {}
+                for r in response.json().get("responses", []):
+                    cell = pending.get(str(r.get("id")))
+                    if cell is None:
+                        continue
+                    if r.get("status") == 200:
+                        out[cell] = (r.get("body") or {}).get("color") or ""
+                    elif r.get("status") in (429, 503, 504):
+                        again[str(r.get("id"))] = cell
+                pending = again
+                if not pending:
+                    break
+                time.sleep(min(2 * (attempt + 1), 15))
+        return out
+
     def get_excel_cell_fill(self, drive_id, item_id, sheet_name, cell_addr):
         """Read a cell's background colour, e.g. "#ADD8E6". Diagnostic use."""
         import urllib.parse

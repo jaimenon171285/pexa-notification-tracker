@@ -2517,6 +2517,136 @@ def api_search_dates():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+# ---------------------------------------------------------------------------
+#  Colour check for Apollo's notes, a tab at a time (Jai, 11 Dec 2026).
+#
+#  A note's words can land without its colour (the paint call after the text
+#  fails quietly when Microsoft or this service is struggling): 76824's
+#  Adjustments cell said "Adj served on O/S" in Thomas's purple, and three SD
+#  cells said "SD lodged" in the paralegals' grey. The cell takes the colour of
+#  its TOP line, so this reads each Apollo column on one weekly tab, works out
+#  from the top line what colour the cell should be, and repaints the ones that
+#  are wrong — only over no colour or one of Apollo's own colours for that
+#  column. A colour a person chose is left. The text is never touched.
+NOTE_LINE_KINDS = [
+    # (what the top line starts with, the kinds whose colour is right — the first is painted)
+    ("adj served on o/s", ["adjustments"]),
+    ("searches all received", ["searchesreceived"]),
+    ("sas received from o/s", ["sasreceived"]),
+    ("sas prepared & sent to o/s", ["sasprepared"]),
+    ("adjustments agreed", ["adjagreed"]),
+    ("sd lodged", ["sdlodged"]),
+    ("sd forms received", ["sdtodo"]),
+    ("dol received", ["sdtodo"]),
+    ("svd received", ["sdtodo"]),
+    ("sd drafted", ["sdtodo", "sdreviewzane"]),              # a VIC purchase is Zane's blue
+    ("sd draft sent to sheriff", ["sdreviewsheriff"]),
+    ("sd draft sent to zane", ["sdreviewzane"]),
+    ("sd draft sent to thomas", ["sdreviewthomas"]),
+    ("dol ready for signing", ["sdreviewzane"]),
+    ("dol edited by the other side", ["sdreviewzane"]),
+    ("dol signed by all", ["sdreviewzane"]),
+    ("mot ready in pexa", ["motready"]),
+    ("bank invited to pexa", ["bank"]),
+    ("cash", ["bank"]),
+    ("mot invited to pexa", ["bank"]),
+]
+NOTE_COLOUR_COLUMNS = ["adjustments", "sd", "bank", "fso"]   # one kind per Apollo column (TTB holds a formula)
+
+
+def _kinds_for_top_line(line, column_kind):
+    """The kinds whose colour suits a cell whose top line is `line`, or None
+    when the line is not one of Apollo's or has no single right colour."""
+    s = str(line or "").strip().lower()
+    if not s.endswith("(from apollo)"):
+        return None
+    if column_kind == "fso":
+        return ["fso"] if "sent to client" in s else None
+    heads = set(APOLLO_KINDS[column_kind]["headers"])
+    for start, kinds in NOTE_LINE_KINDS:
+        if s.startswith(start) and set(APOLLO_KINDS[kinds[0]]["headers"]) & heads:
+            return kinds
+    return None
+
+
+def _check_note_colours(drive_id, item_id, sheet, dry=False):
+    import re
+    values, address = graph_client.get_excel_used_range(drive_id, item_id, sheet)
+    out = {"sheet": sheet, "checked": 0, "repainted": [], "left": [], "columns": {}}
+    if not values or len(values) < 2:
+        out["skipped"] = "empty tab"
+        return out
+    start = 1
+    if address and "!" in address:
+        m = re.match(r"[A-Z]+(\d+)", address.split("!")[1])
+        if m:
+            start = int(m.group(1))
+    todo = []   # (cell, kinds, column_kind)
+    for column_kind in NOTE_COLOUR_COLUMNS:
+        col = _find_col_by_header(values, APOLLO_KINDS[column_kind]["headers"])
+        if col is None:
+            continue
+        out["columns"][column_kind] = _col_letter(col)
+        for ri in range(len(values)):
+            if col >= len(values[ri]) or not re.match(r"\d{3,6}(?!\d)", str(values[ri][0] or "").strip()):
+                continue
+            lines = [ln for ln in str(values[ri][col] or "").splitlines() if ln.strip()]
+            kinds = _kinds_for_top_line(lines[0], column_kind) if lines else None
+            if kinds:
+                todo.append((f"{_col_letter(col)}{start + ri}", kinds, column_kind))
+    out["checked"] = len(todo)
+    fills = graph_client.get_excel_cell_fills(drive_id, item_id, sheet, [t[0] for t in todo])
+    for cell, kinds, column_kind in todo:
+        now = fills.get(cell)
+        if now is None:
+            out["left"].append({"cell": cell, "why": "colour could not be read"})
+            continue
+        now = str(now).upper()
+        right = {str(APOLLO_KINDS[k]["fill"]).upper() for k in kinds}
+        if now in right:
+            continue
+        ours = {str(k["fill"]).upper() for k in APOLLO_KINDS.values()
+                if set(k["headers"]) & set(APOLLO_KINDS[column_kind]["headers"])}
+        if now not in (ours | {"", "#FFFFFF"}):
+            out["left"].append({"cell": cell, "why": "a colour a person chose", "fill": now})
+            continue
+        spec = APOLLO_KINDS[kinds[0]]
+        if not dry:
+            graph_client.set_excel_range_fill(drive_id, item_id, sheet, cell, spec["fill"])
+            graph_client.set_excel_range_font(drive_id, item_id, sheet, cell, spec.get("font", APOLLO_FONT))
+        out["repainted"].append({"cell": cell, "from": now or "no fill", "to": spec["fill"], "kind": kinds[0]})
+    return out
+
+
+@app.route("/api/note-colours", methods=["POST"])
+def api_note_colours():
+    """POST {sheet[, dry][, token]} — put the colour of Apollo's cells right on ONE weekly tab."""
+    data = request.get_json(silent=True) or {}
+    required = os.getenv("APOLLO_NOTE_TOKEN", "")
+    if required and str(data.get("token", "")) != required:
+        return jsonify({"success": False, "error": "unauthorized"}), 401
+    sheet = str(data.get("sheet") or "").strip()
+    if not sheet:
+        return jsonify({"success": False, "error": "sheet is required"}), 400
+    missing = _workbook_not_configured()
+    if missing:
+        return jsonify({"success": False, "error": missing}), 500
+    try:
+        sharepoint_url = os.getenv("SHAREPOINT_EXCEL_URL", "")
+        drive_id, item_id = graph_client.resolve_sharing_url(sharepoint_url)
+        sheets = graph_client.get_excel_worksheets(drive_id, item_id)
+        if sheet not in _week_tabs(sheets):
+            return jsonify({"success": False, "error": "not a weekly tab of the workbook: %s" % sheet}), 400
+        out = _check_note_colours(drive_id, item_id, sheet, dry=bool(data.get("dry")))
+        out.update({"success": True, "dry": bool(data.get("dry"))})
+        if out["repainted"] and not data.get("dry"):
+            logger.info("note colours put right on %s: %s", sheet, ", ".join(r["cell"] for r in out["repainted"]))
+        return jsonify(out)
+    except Exception as e:
+        logger.error("note-colours failed on %s: %s", sheet, e)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @app.route("/api/adj-note/recolour", methods=["POST"])
 def api_adj_note_recolour():
     """POST {matterNumber, kind, onlyIfFill[, dry][, token]} — re-shade Apollo's
