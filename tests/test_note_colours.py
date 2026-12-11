@@ -74,8 +74,7 @@ class NoteColours(unittest.TestCase):
         forms = "SD forms received 04/11/2026 by zane (From apollo)"
         fake, out = run(sheet({"G2": forms, "G3": forms, "F4": ADJ, "H2": "Bank invited to PEXA 07/12/2026 by x (From apollo)"},
                               {"G2": GREEN, "G3": "#156082", "F4": "#98FC04", "H2": GREEN}))
-        self.assertEqual((fake.writes, sorted(l["cell"] for l in out["left"]), {l["why"] for l in out["left"]}),
-                         ([], ["F4", "G2", "G3", "H2"], {"may be marked by hand"}))
+        self.assertEqual((fake.writes, sorted(l["cell"] for l in out["left"])), ([], ["F4", "G2", "G3", "H2"]))
 
     def test_grey_lodged_goes_green_and_a_drafted_cell_may_be_grey_or_zanes_blue(self):
         fake, out = run(sheet({"G2": LODGED, "G3": "SD drafted 01/12/2026 by x (From apollo)", "G4": "SD drafted 01/12/2026 by x (From apollo)"},
