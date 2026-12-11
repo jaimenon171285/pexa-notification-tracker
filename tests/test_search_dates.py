@@ -30,6 +30,10 @@ class Graph(G.FakeGraph):
     def set_excel_range_fill(self, d, i, name, addr, fill):
         self.writes.append(("fill", name, addr, fill))
 
+    def set_excel_fills(self, d, i, name, fills):   # every run in one go
+        for addr, fill in fills:
+            self.set_excel_range_fill(d, i, name, addr, fill)
+
     def set_excel_range_font(self, d, i, name, addr, color):   # black text, once a column
         assert color == "#000000"
         self.fonts.append((name, addr))

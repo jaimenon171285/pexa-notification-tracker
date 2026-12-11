@@ -2522,10 +2522,12 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
                 j += 1
             letter = _col_letter(c)
             addr = f"{letter}{start + rows[i]}" if i == j else f"{letter}{start + rows[i]}:{letter}{start + rows[j]}"
-            if not dry:
-                graph_client.set_excel_range_fill(drive_id, item_id, sheet, addr, colour_of[(key, rows[i])])
             out["painted"].append({"range": addr, "fill": colour_of[(key, rows[i])]})
             i = j + 1
+    # Every run's fill in a few requests (20 a request), not one call a run: the
+    # 116-row tab was some 60 calls and ran past the two-minute limit (11 Dec 2026).
+    if out["painted"] and not dry:
+        graph_client.set_excel_fills(drive_id, item_id, sheet, [(p["range"], p["fill"]) for p in out["painted"]])
     return out
 
 

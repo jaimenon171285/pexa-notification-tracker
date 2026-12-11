@@ -601,6 +601,28 @@ class GraphClient:
                f"/workbook/worksheets/{safe_sheet}/range(address='{range_addr}')/format/fill")
         self._patch_with_retry(url, {"color": fill})
 
+    def set_excel_fills(self, drive_id, item_id, sheet_name, fills):
+        """Shade many cells or runs — [(address, "#RRGGBB"), ...] — 20 a request.
+        A part Graph throttles is sent again; raises when some never land."""
+        import time
+        import urllib.parse
+        safe_sheet = urllib.parse.quote(sheet_name, safe="")
+        base = f"/drives/{drive_id}/items/{item_id}/workbook/worksheets/{safe_sheet}"
+        fills = list(fills)
+        for i in range(0, len(fills), 20):
+            pending = {str(n): f for n, f in enumerate(fills[i:i + 20])}
+            for attempt in range(4):
+                got = self._batch([{"id": k, "method": "PATCH", "url": f"{base}/range(address='{addr}')/format/fill",
+                                    "headers": {"Content-Type": "application/json"}, "body": {"color": colour}}
+                                   for k, (addr, colour) in pending.items()])
+                pending = {k: f for k, f in pending.items()
+                           if not 200 <= int((got.get(k) or {}).get("status") or 0) < 300}
+                if not pending:
+                    break
+                time.sleep(min(3 * (attempt + 1), 15))
+            if pending:
+                raise RuntimeError(f"{sheet_name}: {len(pending)} fill(s) not set, first {next(iter(pending.values()))[0]}")
+
     def set_excel_range_font(self, drive_id, item_id, sheet_name, range_addr, color):
         """The text colour of a cell or a block; waits out a throttle and raises on failure."""
         import urllib.parse
