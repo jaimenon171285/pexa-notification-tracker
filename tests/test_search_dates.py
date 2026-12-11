@@ -136,5 +136,36 @@ def G_env():
     return mock.patch.dict(os.environ, {"SHAREPOINT_EXCEL_URL": "https://example.test/x", "APOLLO_NOTE_TOKEN": ""})
 
 
+class WhatIsOutstanding(unittest.TestCase):
+    """The text column between the two dates (Jai, 11 Dec 2026)."""
+
+    def tab(self, cells):
+        sh = G.build_tab([{"colA": "90170 purchase"}, {"colA": "90171 sale"}])
+        hdr = len(sh.values[0])
+        for grid in (sh.values, sh.formulas, sh.r1c1):
+            for r, row in enumerate(grid):
+                row.append("What is Outstanding" if r == 0 else "")
+        for r, v in cells.items():
+            sh.values[r][hdr] = sh.formulas[r][hdr] = v
+        return sh, tracker._col_letter(hdr)
+
+    def test_text_is_replaced_and_coloured_by_the_flag(self):
+        sh, col = self.tab({1: "typed by somebody", 2: "All received"})
+        fake = Graph({TAB: sh})
+        tracker.graph_client = fake
+        out = tracker._sync_search_dates("d", "i", TAB, {"90170": {"o": "Council 603, Water", "oRed": True},
+                                                          "90171": {"o": "All received", "oRed": False}}, paint=True)
+        self.assertEqual(out["columns"], {"o": col})
+        self.assertEqual([(w["cell"], w["value"], w["fill"]) for w in out["written"]], [(f"{col}2", "Council 603, Water", RED)])
+        self.assertEqual(sorted((p["range"], p["fill"]) for p in out["painted"]), [(f"{col}2", RED), (f"{col}3", GREEN)])
+
+    def test_a_formula_is_left(self):
+        sh, col = self.tab({1: "=A1"})
+        fake = Graph({TAB: sh})
+        tracker.graph_client = fake
+        out = tracker._sync_search_dates("d", "i", TAB, {"90170": {"o": "Not ordered yet", "oRed": True}})
+        self.assertEqual((out["written"], out["left"]), ([], [{"cell": f"{col}2", "why": "formula"}]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2399,6 +2399,10 @@ SEARCH_DATE_COLS = {
     "g": ["date searches or adjustment sheet received", "date searches received/adjustment sheet received",
           "date searches received / adjustment sheet received", "date searches received",
           "date searches or adjustment sheet recieved"],
+    # "What is Outstanding" (Jai, 11 Dec 2026): TEXT, not a date — which searches
+    # are not back yet. Apollo owns the column: the cell is replaced each run
+    # (a formula is left). Red when the row says `oRed`, else green.
+    "o": ["what is outstanding", "what is outstanding?", "whats outstanding", "what's outstanding"],
 }
 SEARCH_DATE_GREEN = "#92D050"   # the sheet's own bright green, black text (Jai, 11 Dec 2026)
 SEARCH_DATE_RED = "#FFC7CE"
@@ -2484,11 +2488,20 @@ def _sync_search_dates(drive_id, item_id, sheet, matters, dry=False, paint=False
                 continue
             cell = f"{_col_letter(c)}{start + ri}"
             formula = formulas[ri][c] if ri < len(formulas) and c < len(formulas[ri]) else None
-            verdict, value = _search_date_cell_state(values[ri][c], formula, want_row[key])
+            if key == "o":
+                value = str(want_row[key] or "").strip()
+                if isinstance(formula, str) and formula.startswith("="):
+                    verdict, value = "leave", "formula"
+                else:
+                    verdict = "same" if str(values[ri][c] if values[ri][c] is not None else "").strip() == value else "write"
+            else:
+                verdict, value = _search_date_cell_state(values[ri][c], formula, want_row[key])
             if verdict == "leave":
                 out["left"].append({"cell": cell, "why": value})
                 continue
             fill = SEARCH_DATE_GREEN if value != "" else SEARCH_DATE_RED
+            if key == "o" and want_row.get("oRed"):
+                fill = SEARCH_DATE_RED
             if verdict == "write":
                 to_write.setdefault(key, {})[ri] = value
                 colour_of[(key, ri)] = fill
