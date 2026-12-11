@@ -78,6 +78,7 @@ def build_tab(rows_spec):
 class FakeGraph:
     def __init__(self, tabs):
         self.tabs = tabs          # name -> FakeSheet
+        tracker._TAB_MATTERS["key"] = None   # a new workbook: forget which matters were on which tab
         self.writes = []          # every write, in order
 
     # reads
@@ -120,6 +121,16 @@ class FakeGraph:
 
     def get_excel_cell_font_color(self, d, i, name, cell):
         return self.tabs[name].font.get(cell, "#000000")
+
+    def get_column_a(self, d, i, names, rows=2000):
+        self.column_a_reads = getattr(self, "column_a_reads", 0) + 1
+        return {n: [r[0] if r else "" for r in self.tabs[n].values] for n in names}
+
+    def set_excel_range_fill(self, d, i, name, addr, fill):
+        self.set_excel_cell_fill(d, i, name, addr, fill)
+
+    def set_excel_range_font(self, d, i, name, addr, color):
+        self.set_excel_cell_font_color(d, i, name, addr, color)
 
     # writes
     def update_excel_cell(self, d, i, name, cell, value, fill=None, font=None):

@@ -72,7 +72,7 @@ def push_to_apollo(parsed):
         logger.warning("Apollo push failed for %s: %s", parsed.get("matter_number"), e)
         return "error"
 
-from graph_client import GraphClient
+from graph_client import GraphClient, ColourNotSet
 import apollo_health
 from workspace_creator import WorkspaceCreator
 
@@ -1304,7 +1304,9 @@ def _repaint_if_top(drive_id, item_id, sheet, cell, existing, note_text, spec, f
     colour), give the cell that note's colour — only when the cell has no
     colour, or has one of Apollo's own colours for this column. Any other colour
     is one a person chose and is left alone. The text is never touched.
-    Returns True when the cell was painted. Never raises: the note is there."""
+    Returns True when the cell was painted, False when it needed none, and None
+    when it needed paint and Graph refused (the caller asks to be sent the note
+    again). Never raises: the note is there."""
     try:
         want = [ln.strip() for ln in str(note_text or "").splitlines() if ln.strip()]
         have = [ln.strip() for ln in str(existing or "").splitlines() if ln.strip()]
@@ -1315,13 +1317,54 @@ def _repaint_if_top(drive_id, item_id, sheet, cell, existing, note_text, spec, f
         now = str(graph_client.get_excel_cell_fill(drive_id, item_id, sheet, cell) or "").upper()
         if now == str(fill).upper() or now not in (ours | {"", "#FFFFFF"}):
             return False
-        graph_client.set_excel_cell_fill(drive_id, item_id, sheet, cell, fill)
-        graph_client.set_excel_cell_font_color(drive_id, item_id, sheet, cell, font)
+    except Exception as e:
+        # The colour could not be READ: nothing says it is wrong. The note stands.
+        logger.warning(f"Apollo note repaint failed for {sheet}!{cell}: {e}")
+        return False
+    try:
+        graph_client.set_excel_range_fill(drive_id, item_id, sheet, cell, fill)   # raises when Graph refuses
+        graph_client.set_excel_range_font(drive_id, item_id, sheet, cell, font)
         logger.info(f"Apollo note repainted: {sheet}!{cell} {now or 'no fill'} -> {fill} (its line was already on top)")
         return True
     except Exception as e:
         logger.warning(f"Apollo note repaint failed for {sheet}!{cell}: {e}")
-        return False
+        return None
+
+
+# Which matters are on which weekly tab — column A of every tab in one Graph
+# request, kept two minutes (Jai, 11 Dec 2026: "lets do 1-4"). A note read all
+# 13 weekly tabs to find one row; it now reads only the tab(s) its matter is on.
+# The sheet is the guide, not Apollo's settlement date: rows are moved between
+# tabs by hand. A row added in the last two minutes is not seen until the list
+# is read again — its note is queued and lands on Apollo's next try.
+_TAB_MATTERS = {"at": 0.0, "key": None, "tabs": {}}
+_TAB_MATTERS_TTL = 120
+
+
+def _tabs_with_matter(drive_id, item_id, week_tabs, matter_num):
+    """The weekly tabs with a row for this matter, in the workbook's order.
+    Every weekly tab when the list cannot be read (the old way: still right)."""
+    import re
+    import time
+    try:
+        key = (drive_id, item_id, tuple(week_tabs))
+        if _TAB_MATTERS["key"] != key or time.time() - _TAB_MATTERS["at"] > _TAB_MATTERS_TTL:
+            col_a = graph_client.get_column_a(drive_id, item_id, week_tabs)
+            if set(col_a) != set(week_tabs):
+                return list(week_tabs)          # a tab could not be read: do not guess
+            tabs = {}
+            for name, cells in col_a.items():
+                found = set()
+                for v in cells:
+                    m = re.match(r"\d+", str(v or "").strip())
+                    if m:
+                        found.add(m.group(0))
+                tabs[name] = found
+            _TAB_MATTERS.update({"at": time.time(), "key": key, "tabs": tabs})
+        return [t for t in week_tabs if matter_num in _TAB_MATTERS["tabs"].get(t, ())]
+    except Exception as e:
+        logger.warning(f"tab list for notes could not be read ({e}) — reading every weekly tab")
+        return list(week_tabs)
 
 
 def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=False):
@@ -1388,12 +1431,14 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
     try:
         drive_id, item_id = graph_client.resolve_sharing_url(sharepoint_url)
         sheets = graph_client.get_excel_worksheets(drive_id, item_id)
-        updated, errors, refused, already, repainted = [], [], [], [], []
+        updated, errors, refused, already, repainted, unpainted = [], [], [], [], [], []
 
         # Weekly tabs ONLY (a name that is a date range) — never PEXA CHECK,
         # Import, TTB, Master Data, invoices or whatever helper tab the next
-        # monthly file brings. See _is_week_tab.
-        for sheet in _week_tabs(sheets):
+        # monthly file brings. See _is_week_tab. And of those, only the tab(s)
+        # this matter is on (_tabs_with_matter) — every tab was read for every
+        # note, about a minute a note on the December workbook.
+        for sheet in _tabs_with_matter(drive_id, item_id, _week_tabs(sheets), matter_num):
             try:
                 # Values AND formulas in the one read — the formula guard below
                 # needs no extra Graph call.
@@ -1456,9 +1501,12 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
                         # 2026: "SD lodged ... should be automarked" green — 76318,
                         # 76685, 76615 said SD lodged in the paralegals' grey). See
                         # _repaint_if_top.
-                        if spec and _repaint_if_top(drive_id, item_id, sheet, target_cell,
-                                                    existing, note_text, spec, fill, font):
+                        painted = spec and _repaint_if_top(drive_id, item_id, sheet, target_cell,
+                                                           existing, note_text, spec, fill, font)
+                        if painted:
                             repainted.append(f"{sheet}!{target_cell}")
+                        elif painted is None and spec:
+                            unpainted.append(f"{sheet}!{target_cell}")   # it needed paint and Graph refused
                         logger.info(f"Apollo note already in {sheet}!{target_cell} for matter {matter_num} — not written twice: {note_text}")
                         continue
                     if late and existing:
@@ -1469,8 +1517,15 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
                         new_value = f"{note_text}\n{existing}" if existing else note_text
                         cell_fill, cell_font = fill, font
 
-                    graph_client.update_excel_cell(drive_id, item_id, sheet, target_cell,
-                                                   new_value, fill=cell_fill, font=cell_font)
+                    try:
+                        graph_client.update_excel_cell(drive_id, item_id, sheet, target_cell,
+                                                       new_value, fill=cell_fill, font=cell_font)
+                    except ColourNotSet as colour_err:
+                        # The words are in. Say so (never "not written"), and say
+                        # the colour is owed: the answer is then a 503, Apollo
+                        # sends the note again, and that finds the words and paints.
+                        unpainted.append(f"{sheet}!{target_cell}")
+                        logger.warning(f"Apollo note written WITHOUT its colour: {colour_err}")
                     updated.append(f"{sheet}!{target_cell}")
                     logger.info(f"Apollo note{' (late)' if late else ''}: {sheet}!{target_cell} for matter {matter_num}: {note_text}")
             except Exception as sheet_err:
@@ -1479,14 +1534,16 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
         # Nothing written because every row found was a formula cell: that is a
         # refusal, not "not found" — Apollo must not queue it to try again.
         # A note that was already in its cell(s) is a success: it is there.
-        if updated or already:
+        if unpainted:
+            error, code = "the note is in its cell but its colour is not — send it again", "colour_not_set"
+        elif updated or already:
             error, code = None, None
         elif refused:
             error, code = FORMULA_REFUSED, "formula_cell"
         else:
             error, code = "matter not found on any weekly tab", None
         return {
-            "success": bool(updated or already),
+            "success": bool(updated or already) and not unpainted,
             "matter": matter_num,
             "column": col_letter,
             "note": note_text,
@@ -1494,6 +1551,7 @@ def _push_sheet_note(matter_number, note_text, col_letter=None, kind=None, late=
             "updated": updated,
             "already": already,
             "repainted": repainted,
+            "unpainted": unpainted,
             "refused": refused,
             "errors": errors,
             "error": error,
@@ -1608,6 +1666,8 @@ def api_adj_note():
         # 409: the request was fine, the cell is the team's formula. Final —
         # Apollo records it and does not retry.
         return jsonify(result), 409
+    if result.get("code") == "colour_not_set":
+        return jsonify(result), 503      # Apollo sends it again in ten minutes; that one only paints
     if err == "matter not found on any weekly tab":
         return jsonify(result), 404
     # A bad request, not an outage: Apollo retries a 5xx, so an unknown kind

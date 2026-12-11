@@ -8,6 +8,10 @@ logger = logging.getLogger(__name__)
 GRAPH_API_BASE = "https://graph.microsoft.com/v1.0"
 
 
+class ColourNotSet(RuntimeError):
+    """A note's words are in its cell but its colour could not be set."""
+
+
 class GraphClient:
     def __init__(self):
         self.tenant_id = os.getenv("AZURE_TENANT_ID")
@@ -446,45 +450,94 @@ class GraphClient:
             response = requests.post(url, headers=self._headers())
         response.raise_for_status()
 
+    def _batch(self, reqs):
+        """One Graph JSON batch (at most 20 requests). Returns {id: response}.
+        Retries the whole batch when Graph itself is throttled or busy."""
+        import time
+        body = {"requests": reqs}
+        for attempt in range(4):
+            response = requests.post(f"{GRAPH_API_BASE}/$batch", headers=self._headers(), json=body)
+            if response.status_code == 401:
+                self._get_token()
+                response = requests.post(f"{GRAPH_API_BASE}/$batch", headers=self._headers(), json=body)
+            if response.status_code in (429, 503, 504) and attempt < 3:
+                time.sleep(min(2 * (attempt + 1), 15))
+                continue
+            response.raise_for_status()
+            return {str(r.get("id")): r for r in response.json().get("responses", [])}
+        return {}
+
     def update_excel_cell(self, drive_id, item_id, sheet_name, cell_addr, value, fill=None, font=None):
         """Write a value to a specific cell in a worksheet, with no text wrapping.
         Pass fill="#RRGGBB" to also shade the cell (used to mark Apollo's notes),
         and font="#RRGGBB" for the text colour on that fill — white on Apollo's
-        purple (Jai, 2026-09-10)."""
+        purple (Jai, 2026-09-10).
+
+        ONE request since 11 Dec 2026 (Jai: "lets do 1-4"): the words, the fill
+        and the text colour go to Graph together, where they were three calls and
+        a failed colour call was swallowed — 76824 said "Adj served" in purple and
+        three SD cells said "SD lodged" in grey. A part Graph throttles is sent
+        again. The words not landing raises as before; the words landing WITHOUT
+        their colour raises ColourNotSet, so the caller can say so and the note is
+        sent again (the retry finds the words and only paints).
+
+        The font is set whenever the fill is: writing a value does not reset the
+        font colour, so white text from a dark fill stayed white on a light one
+        and the note was invisible (Sheriff 2026-08-12)."""
+        import time
         import urllib.parse
         safe_sheet = urllib.parse.quote(sheet_name, safe="")
-        url = f"{GRAPH_API_BASE}/drives/{drive_id}/items/{item_id}/workbook/worksheets/{safe_sheet}/range(address='{cell_addr}')"
-        payload = {"values": [[value]]}
-        response = requests.patch(url, headers=self._headers(), json=payload)
-        if response.status_code == 401:
-            self._get_token()
-            response = requests.patch(url, headers=self._headers(), json=payload)
-        response.raise_for_status()
-
-        # Disable text wrapping only — don't touch cell colours unless asked to
-        try:
-            fmt_url = f"{url}/format"
-            fmt_payload = {"wrapText": False}
-            requests.patch(fmt_url, headers=self._headers(), json=fmt_payload)
-        except Exception:
-            pass  # Non-critical
-
+        rel = f"/drives/{drive_id}/items/{item_id}/workbook/worksheets/{safe_sheet}/range(address='{cell_addr}')"
+        hdr = {"Content-Type": "application/json"}
+        parts = {"value": {"id": "value", "method": "PATCH", "url": rel, "headers": hdr, "body": {"values": [[value]]}},
+                 "wrap": {"id": "wrap", "method": "PATCH", "url": f"{rel}/format", "headers": hdr, "body": {"wrapText": False}}}
         if fill:
+            parts["fill"] = {"id": "fill", "method": "PATCH", "url": f"{rel}/format/fill", "headers": hdr, "body": {"color": fill}}
+            parts["font"] = {"id": "font", "method": "PATCH", "url": f"{rel}/format/font", "headers": hdr, "body": {"color": font or "#000000"}}
+        pending, last = dict(parts), {}
+        for attempt in range(4):
             try:
-                requests.patch(f"{url}/format/fill", headers=self._headers(),
-                               json={"color": fill})
-                # Set the font too. Writing a value does NOT reset the
-                # font colour, so a cell that previously held white text on a dark
-                # fill kept the white font — our note landed on a light blue fill and
-                # was invisible, and staff were recolouring each one by hand
-                # (Sheriff 2026-08-12). Only done when we set the fill, so cells we
-                # aren't styling keep whatever the team chose.
-                requests.patch(f"{url}/format/font", headers=self._headers(),
-                               json={"color": font or "#000000"})
-            except Exception:
-                pass  # Non-critical — the note itself already landed
+                got = self._batch(list(pending.values()))
+            except Exception as e:
+                if "value" in pending:
+                    raise                      # the words did not land: as it always was
+                got, last = {}, {k: str(e) for k in pending}
+            for k in list(pending):
+                status = (got.get(k) or {}).get("status")
+                if status is not None and 200 <= int(status) < 300:
+                    pending.pop(k)
+                else:
+                    last[k] = f"HTTP {status}" if status is not None else last.get(k, "no answer")
+            if "value" in pending and (got.get("value") or {}).get("status") not in (429, 503, 504, None):
+                raise RuntimeError(f"{sheet_name}!{cell_addr}: the cell was not written ({last.get('value')})")
+            if not pending or attempt == 3:
+                break
+            time.sleep(min(2 * (attempt + 1), 15))
+        if "value" in pending:
+            raise RuntimeError(f"{sheet_name}!{cell_addr}: the cell was not written ({last.get('value')})")
+        if "fill" in pending or "font" in pending:
+            raise ColourNotSet(f"{sheet_name}!{cell_addr}: the words are in, the colour is not ({last.get('fill') or last.get('font')})")
+        return {"address": cell_addr}
 
-        return response.json()
+    def get_column_a(self, drive_id, item_id, sheet_names, rows=2000):
+        """Column A of many tabs in few calls (20 tabs a request): which matters
+        are on which tab, without reading the tabs. {tab: [cell, ...]}; a tab that
+        could not be read is left out."""
+        import urllib.parse
+        out = {}
+        names = list(sheet_names)
+        for i in range(0, len(names), 20):
+            chunk = names[i:i + 20]
+            reqs = [{"id": str(n), "method": "GET",
+                     "url": (f"/drives/{drive_id}/items/{item_id}/workbook/worksheets/"
+                             f"{urllib.parse.quote(s, safe='')}/range(address='A1:A{rows}')?$select=values")}
+                    for n, s in enumerate(chunk)]
+            got = self._batch(reqs)
+            for n, s in enumerate(chunk):
+                r = got.get(str(n)) or {}
+                if r.get("status") == 200:
+                    out[s] = [row[0] if row else "" for row in ((r.get("body") or {}).get("values") or [])]
+        return out
 
     def update_excel_range(self, drive_id, item_id, sheet_name, range_addr, values):
         """Write a block of cells in ONE call. `values` is a 2D list matching the

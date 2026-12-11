@@ -120,7 +120,7 @@ class NotesOnlyOnWeekTabs(unittest.TestCase):
         self.assertFalse(out["success"])
         self.assertEqual(out["error"], "matter not found on any weekly tab")
         self.assertEqual(fake.writes, [])
-        self.assertEqual(fake.reads, ["5 October - 9 October"])
+        self.assertEqual(fake.reads, [])   # column A said it is on no weekly tab: no tab is read (11 Dec 2026)
 
     def test_a_copied_week_tab_is_not_written(self):
         fake = install({"5 Oct - 9 Oct": tab({"colA": "90104 PURCHASE"}),
