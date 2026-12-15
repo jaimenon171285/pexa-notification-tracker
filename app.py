@@ -3582,16 +3582,11 @@ scheduler = BackgroundScheduler()
 if RUN_NOTIFICATIONS:
     scheduler.add_job(sync_emails, "interval", minutes=sync_interval, id="email_sync")
     scheduler.add_job(check_overdue_tasks, "interval", hours=1, id="overdue_check")
-    # Every 30 minutes (Jai, 2026-12-15: was hourly). Unlike auto_push_notifications below, this reads one sheet at a
-    # time and never caches the workbook, so it doesn't carry that job's OOM
-    # risk (Jai, 2026-08-29).
-    scheduler.add_job(_sync_possession, "interval", minutes=30, id="possession_sync")
-    # Responsible (Zane / Thomas / Sheriff-only) — every 30 minutes too, so a
-    # matter that moves onto a new weekly tab is filled without anyone asking
-    # (Jai, 2026-09-15; 30 min since 2026-12-15). Starts 15 minutes after
-    # Possession so the two workbook reads never share the one worker.
-    scheduler.add_job(_sync_responsible, "interval", minutes=30, id="responsible_sync",
-                      next_run_time=datetime.now(timezone.utc) + timedelta(minutes=15))
+    # Possession and Responsible are NOT scheduled here any more (Jai, 15 Dec
+    # 2026: "just go direct from apollo like the other columns"). Apollo writes
+    # both itself every 30 minutes (functions/sheetPersonCols.js, job
+    # sheetPersonColsSync). /api/possession-sync and /api/responsible-sync stay
+    # as the by-hand spare.
     # auto_push_notifications is NOT scheduled any more (Jai, 2026-08-23).
     #
     # It pushed PEXA notifications into the shared spreadsheet's PEXA Notes
@@ -3626,8 +3621,6 @@ scheduler.start()
 if RUN_NOTIFICATIONS:
     logger.info("Running initial email sync...")
     sync_emails()
-    logger.info("Running initial possession sync...")
-    _sync_possession()
 if RUN_WORKSPACES:
     logger.info("Running initial workspace sync...")
     sync_workspaces()
